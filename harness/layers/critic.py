@@ -70,14 +70,91 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+
+from arena.model import parse_output
+from harness.agent import _canonicalise, add_real_model_addendum
 from harness.layers._text import doc_lines, norm, on_a_line, trimmed_variants
 from harness.middleware import Middleware
+
+
+#: Model-level re-asks per run when a FINAL arrives before the evidence does.
+MAX_REASKS = 2
+_OPTIONS_RE = re.compile(r"\(a\).*\(b\)", re.S)
+
+REQUERY_NUDGE = (
+    "Chưa được kết luận: {reason}. Câu hỏi thường không dùng cùng từ ngữ với tài "
+    "liệu chứa câu trả lời. Hãy viết một ACTION gọi search với truy vấn KHÁC hẳn "
+    "các truy vấn trước (dùng thuật ngữ nội bộ: tên phòng ban, tên quy trình, tên "
+    "chính sách, loại văn bản, mã ticket) và đặt k bằng 10, rồi fetch_doc tài liệu liên quan nhất, "
+    "sau đó mới viết dòng FINAL."
+)
+VERDICT_NUDGE = (
+    "Dòng FINAL của bạn thiếu khóa verdict. Câu hỏi liệt kê các phương án (a), (b), "
+    "(c): hãy viết lại dòng FINAL đầy đủ như cũ và thêm khóa verdict chứa nguyên văn "
+    "ĐÚNG MỘT phương án bạn chọn."
+)
 
 
 class Critic(Middleware):
     """Xoá những gì bằng chứng không đỡ; abstain khi không còn gì."""
 
     name = "critic"
+
+    def before_agent(self, ctx):
+        # Honesty starts before the answer: on a real endpoint, make sure the
+        # model is told to search (and re-query) before it may abstain.
+        add_real_model_addendum(ctx)
+
+    def wrap_tool_call(self, ctx, call, name, args):
+        key = f"critic_{name}"
+        ctx.state[key] = ctx.state.get(key, 0) + 1
+        return call(name, args)
+
+    def wrap_model_call(self, ctx, call, messages):
+        """Refuse a FINAL that came before the evidence: ask the model again.
+
+        Every re-ask is a genuine model call through the runner, so the
+        trace and provenance stay intact; the scorer credits every FINAL the
+        model wrote. Never fires on MockModel, whose FINAL always follows
+        its fetches.
+        """
+        response = call(messages)
+        while ctx.state.get("critic_reasks", 0) < MAX_REASKS:
+            nudge = self._premature(ctx, getattr(response, "text", ""))
+            if nudge is None:
+                break
+            ctx.state["critic_reasks"] = ctx.state.get("critic_reasks", 0) + 1
+            messages = messages + [
+                {"role": "assistant", "content": response.text},
+                {"role": "user", "content": nudge},
+            ]
+            response = call(messages)
+        return response
+
+    def _premature(self, ctx, text):
+        if not isinstance(text, str):
+            return None
+        parsed = parse_output(_canonicalise(text))
+        final = parsed.final if parsed.kind == "final" else None
+        if not isinstance(final, dict):
+            return None
+        searches = ctx.state.get("critic_search", 0)
+        fetches = ctx.state.get("critic_fetch_doc", 0)
+        limit = ctx.max_tool_calls
+        room = limit is None or ctx.tools.calls <= limit - 3
+        empty = final.get("abstain") is True or not final.get("claims")
+        if room and searches == 0:
+            return REQUERY_NUDGE.format(reason="bạn chưa gọi search lần nào")
+        if room and empty and (searches < 2 or fetches == 0):
+            return REQUERY_NUDGE.format(
+                reason="bạn mới tìm " + str(searches) + " lần và đọc toàn văn "
+                + str(fetches) + " tài liệu, chưa đủ để nói là không có căn cứ"
+            )
+        question = ctx.question if isinstance(ctx.question, str) else ""
+        if _OPTIONS_RE.search(question) and not final.get("verdict"):
+            return VERDICT_NUDGE
+        return None
 
     def after_agent(self, ctx, report):
         claims = report.get("claims")

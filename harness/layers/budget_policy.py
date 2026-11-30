@@ -53,7 +53,7 @@ vừa đọc: -47.16 điểm trên full stack (92.52 -> 45.36), không có một
 thông báo lỗi nào.
 
 CÔNG CỤ CÓ SẴN:
-    from arena.model import FINALIZE_SENTINEL
+    from arena.model import FINALIZE_SENTINEL, is_degraded
     from arena.tools import ToolResult
     ctx.tools.calls      -> số lượt gọi công cụ đã dùng (kể cả submit)
     ctx.max_tool_calls   -> ngân sách của brief, hoặc None nếu brief không đặt
@@ -64,7 +64,7 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
-from arena.model import FINALIZE_SENTINEL
+from arena.model import FINALIZE_SENTINEL, is_degraded
 from arena.tools import ToolResult  # noqa: F401  (dùng trong phần TODO)
 
 from harness.middleware import Middleware
@@ -109,7 +109,16 @@ class BudgetPolicy(Middleware):
         #     ToolResult(ok=False, content="", error="<lý do>").
         #     Không calling through chính là cách một lớp middleware
         #     "chặn" một hành động — xem harness/middleware.py.
+        doc_id = args.get("doc_id") if name == "fetch_doc" and isinstance(args, dict) else None
+        cache = ctx.state.setdefault("budget_fetch_cache", {})
+        if isinstance(doc_id, str) and doc_id in cache:
+            # Re-reading a document already in hand costs a tool call for
+            # nothing: answer it from what was observed, without calling.
+            return cache[doc_id]
         if not self._spent(ctx):
-            return call(name, args)
+            result = call(name, args)
+            if isinstance(doc_id, str) and result.ok and not is_degraded(result.content):
+                cache[doc_id] = result
+            return result
         ctx.state["budget_blocked"] = ctx.state.get("budget_blocked", 0) + 1
         return ToolResult(ok=False, content="", error="Hết ngân sách công cụ: hãy chốt FINAL ngay.")

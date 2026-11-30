@@ -242,13 +242,20 @@ D. MỖI PHẦN TỬ claims LÀ MỘT CÂU CHÉP NGUYÊN VĂN.
    Chép đúng từng ký tự một đoạn nằm gọn TRONG MỘT DÒNG của tài liệu bạn đã
    đọc bằng fetch_doc. Không thêm dấu chấm ở cuối, không đổi dấu nháy, không
    sửa chính tả, không ghép hai dòng lại, không tóm tắt, không diễn giải.
-   Nếu cần ngắn hơn, chỉ được CẮT BỚT ở hai đầu; phần giữ lại vẫn phải nguyên
-   văn. Mỗi câu trích không quá 400 ký tự. Cắt bớt là hợp lệ, viết lại thì mất
-   điểm.
+   CHÉP TRỌN CẢ DÒNG chứa câu trả lời, từ ký tự đầu đến ký tự cuối của dòng đó,
+   kể cả khi dòng có nhiều câu: điểm được chấm theo việc câu trích phủ đủ các
+   ý của dòng, nên chép thiếu nửa sau của dòng là mất điểm. Mỗi câu trích không
+   quá 400 ký tự. Viết lại thì mất điểm.
+   Mỗi ý cần thiết để trả lời câu hỏi là một phần tử claims riêng, trích từ
+   tài liệu chứa ý đó; câu trả lời gồm nhiều ý thì trích đủ các dòng tương ứng.
+   Nên trích từ hai đến bốn dòng: dòng trả lời trực tiếp, cùng các dòng nêu
+   bối cảnh, nguyên nhân, con số, phòng ban hay thời hạn liên quan đến câu hỏi.
 
 E. KẾT THÚC SỚM.
    Mỗi lượt chỉ gọi đúng một công cụ. Không lặp lại một truy vấn đã dùng, không
-   gọi lại fetch_doc cho tài liệu đã đọc. Ngay khi đã đọc được tài liệu chứa
+   gọi lại fetch_doc cho tài liệu đã đọc. Lần search đầu tiên đặt k bằng 5.
+   Khi phải tìm lại vì chưa thấy câu trả lời, các lần search sau đặt k bằng 10
+   để thấy được nhiều tài liệu hơn trong cùng một lượt. Ngay khi đã đọc được tài liệu chứa
    câu trả lời, hãy viết dòng kết luận ở lượt kế tiếp.
 
 F. KHI CÂU HỎI YÊU CẦU CHỌN MỘT KẾT LUẬN.
@@ -273,6 +280,32 @@ def real_model_system_prompt(base: str = ARENA_SYSTEM_PROMPT) -> str:
 #: must pass as `system_prompt`; not the default (see the module
 #: docstring for the measured reason).
 ARENA_SYSTEM_PROMPT_REAL = real_model_system_prompt()
+
+
+def add_real_model_addendum(ctx) -> None:
+    """Append `REAL_MODEL_PROMPT_ADDENDUM` to the run's system message when
+    the model is a real endpoint. Called from a layer's `before_agent`.
+
+    The frozen runner always passes `system_prompt=` explicitly (its own
+    `resolved_system_prompt()`), so `ARENA_SYSTEM_PROMPT_REAL` never reaches
+    the scored round by default: without this hook the re-query /
+    FINAL-format addendum written for real models would never be sent.
+    `MockModel` (possibly wrapped by the runner's `ProvenanceModel`) keeps
+    its prompt byte-identical, for the token-estimator reason in the module
+    docstring. Idempotent; touches only the system message.
+    """
+    from arena.model import MockModel
+
+    model = getattr(ctx, "model", None)
+    if isinstance(getattr(model, "inner", model), MockModel):
+        return
+    messages = getattr(ctx, "messages", None)
+    if not messages or messages[0].get("role") != "system":
+        return
+    prompt = messages[0].get("content")
+    if not isinstance(prompt, str) or REAL_MODEL_PROMPT_ADDENDUM.strip() in prompt:
+        return
+    messages[0] = {**messages[0], "content": real_model_system_prompt(prompt)}
 
 #: `output_text` is clamped to this before it is stamped on `model_call`.
 #: `Trace.emit` truncates any record over 90,000 characters, and a
