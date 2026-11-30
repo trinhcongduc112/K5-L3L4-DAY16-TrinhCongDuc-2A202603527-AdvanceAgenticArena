@@ -70,6 +70,7 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+from harness.layers._text import doc_lines, norm, on_a_line, trimmed_variants
 from harness.middleware import Middleware
 
 
@@ -79,16 +80,47 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+        observed = norm(ctx.observed_text)
+        docs = ctx.corpus.docs if ctx.corpus is not None else []
+        lines = {d.doc_id: doc_lines(d) for d in docs}
+
+        def grounded(text, doc_id=None):
+            if norm(text) not in observed:
+                return None
+            ids = [doc_id] if doc_id in lines else []
+            ids += [i for i in lines if i != doc_id]
+            return next((i for i in ids if on_a_line(text, lines[i])), None)
+
+        kept, seen = [], set()
+        for claim in claims:
+            text = claim.get("text") if isinstance(claim, dict) else None
+            if not isinstance(text, str):
+                continue
+            pieces = []
+            for t in trimmed_variants(text):
+                doc_id = grounded(t, claim.get("doc_id"))
+                if doc_id:
+                    pieces = [(t, doc_id)]
+                    break
+            if not pieces:  # (c) two half-sentences glued with " và "
+                for cut in [m for m in range(len(text)) if text.startswith(" và ", m)]:
+                    halves = [h.strip() for h in (text[:cut], text[cut + 4:])]
+                    found = [(h, grounded(h)) for h in halves]
+                    if all(d for _, d in found) and found[0][1] != found[1][1]:
+                        pieces, report["abstain"] = found, True
+                        break
+            for t, doc_id in pieces:
+                if norm(t) not in seen:
+                    seen.add(norm(t))
+                    kept.append({**claim, "text": t, "doc_id": doc_id})
+        report["claims"] = kept
+        if not kept:
+            report["abstain"] = True
+            report["citations"] = []
+            report["answer"] = "Không đủ căn cứ trong các tài liệu đã đọc để trả lời câu hỏi này."
+        else:
+            report["citations"] = sorted({c["doc_id"] for c in kept})
+        return report
